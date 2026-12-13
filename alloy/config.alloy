@@ -1,0 +1,164 @@
+// ---- Logs: Docker containers -> Loki ----
+
+discovery.docker "containers" {
+	host             = "unix:///var/run/docker.sock"
+	refresh_interval = "30s"
+}
+
+discovery.relabel "containers" {
+	targets = discovery.docker.containers.targets
+
+	// Opt-in: only containers labelled observability.logs=true are collected.
+	rule {
+		source_labels = ["__meta_docker_container_label_observability_logs"]
+		regex         = "true"
+		action        = "keep"
+	}
+	// service_name is the identity shared by logs, metrics and traces.
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+		target_label  = "stack_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+}
+
+loki.source.docker "containers" {
+	host             = "unix:///var/run/docker.sock"
+	targets          = discovery.relabel.containers.output
+	forward_to       = [loki.process.structured.receiver]
+	refresh_interval = "30s"
+}
+
+loki.process "structured" {
+	forward_to = [loki.write.default.receiver]
+
+	// Covers the app's JSON lines and Traefik's JSON access log. Non-JSON
+	// lines pass through unchanged (drop_malformed = false).
+	stage.json {
+		expressions = {
+			level     = "level",
+			trace_id  = "trace_id",
+			span_id   = "span_id",
+			client_ip = "ClientHost",
+			status    = "http_status",
+			tr_status = "DownstreamStatus",
+		}
+		drop_malformed = false
+	}
+
+	// Traefik reports DownstreamStatus, the app reports http_status.
+	stage.template {
+		source   = "status"
+		template = "{{ if .status }}{{ .status }}{{ else }}{{ .tr_status }}{{ end }}"
+	}
+
+	// Level becomes a stream label, so it must stay low-cardinality.
+	stage.template {
+		source   = "level"
+		template = "{{ if .level }}{{ .level | ToLower }}{{ else }}info{{ end }}"
+	}
+
+	stage.labels {
+		values = {
+			level = "level",
+		}
+	}
+
+	// High-cardinality fields go to structured metadata, not labels, so they
+	// are filterable (| trace_id="...") without creating new streams.
+	stage.structured_metadata {
+		values = {
+			trace_id  = "trace_id",
+			span_id   = "span_id",
+			client_ip = "client_ip",
+			status    = "status",
+		}
+	}
+}
+
+loki.write "default" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
+}
+
+// ---- OTLP: traces and metrics from applications ----
+
+otelcol.receiver.otlp "default" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		metrics = [otelcol.processor.transform.service_name.input]
+		traces  = [otelcol.processor.batch.traces.input]
+	}
+}
+
+otelcol.processor.batch "traces" {
+	output {
+		traces = [otelcol.exporter.otlphttp.tempo.input]
+	}
+}
+
+otelcol.exporter.otlphttp "tempo" {
+	client {
+		endpoint = "http://tempo:4318"
+
+		tls {
+			insecure = true
+		}
+	}
+}
+
+// Runs first: the exporter flattens resource attributes away when it builds
+// Prometheus series, so service.name is copied onto each datapoint as
+// service_name while the resource is still available.
+otelcol.processor.transform "service_name" {
+	error_mode = "ignore"
+
+	metric_statements {
+		context    = "datapoint"
+		statements = [
+			"set(attributes[\"service_name\"], resource.attributes[\"service.name\"])",
+		]
+	}
+
+	output {
+		metrics = [otelcol.processor.deltatocumulative.default.input]
+	}
+}
+
+// The app emits delta temporality; Prometheus remote_write only accepts
+// cumulative counters and histograms, so deltas must be accumulated here.
+otelcol.processor.deltatocumulative "default" {
+	max_stale = "10m"
+
+	output {
+		metrics = [otelcol.exporter.prometheus.default.input]
+	}
+}
+
+otelcol.exporter.prometheus "default" {
+	forward_to = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.remote_write "default" {
+	endpoint {
+		url = "http://prometheus:9090/api/v1/write"
+	}
+}

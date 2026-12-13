@@ -1,0 +1,69 @@
+groups:
+  - name: application
+    rules:
+      # Traefik's default histogram buckets are 0.1, 0.3, 1.2 and 5 seconds.
+      # histogram_quantile interpolates linearly inside a bucket, so P95 and
+      # the median can each jump between bucket edges and the ratio moves in
+      # steps rather than smoothly. Treat it as a coarse signal, not a precise
+      # measurement.
+      #
+      # Guards: the min-traffic clause suppresses the alert on idle services
+      # (a handful of slow requests would otherwise dominate the quantiles),
+      # and "> 0" on the median drops the division instead of returning
+      # +Inf or NaN.
+      - alert: HighLatencyP95ToMedianRatio
+        expr: |
+          (
+            histogram_quantile(0.95,
+              sum by (service_name, le) (
+                rate(traefik_service_request_duration_seconds_bucket{service_name!=""}[2m])
+              )
+            )
+            /
+            (
+              histogram_quantile(0.50,
+                sum by (service_name, le) (
+                  rate(traefik_service_request_duration_seconds_bucket{service_name!=""}[2m])
+                )
+              ) > 0
+            )
+          ) > 4
+          and on (service_name)
+          sum by (service_name) (
+            rate(traefik_service_request_duration_seconds_count{service_name!=""}[2m])
+          ) >= 0.5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "P95 latency is more than 4x the median on {{ $labels.service_name }}"
+          description: "P95 is {{ $value | printf \"%.1f\" }}x the median over the last 2 minutes."
+
+      - alert: High5xxRate
+        expr: |
+          (
+            sum by (service_name) (
+              rate(traefik_service_requests_total{service_name!="", code=~"5.."}[2m])
+            )
+            /
+            (
+              sum by (service_name) (
+                rate(traefik_service_requests_total{service_name!=""}[2m])
+              ) >= 0.5
+            )
+          ) * 100 > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "5xx responses above 5% on {{ $labels.service_name }}"
+          description: "{{ $value | printf \"%.1f\" }}% of requests returned 5xx over the last 2 minutes."
+
+      - alert: ScrapeTargetDown
+        expr: up{job=~"prometheus|alloy|traefik|alertmanager"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape target {{ $labels.job }} is down"
+          description: "{{ $labels.instance }} has not been scraped successfully for 1 minute."

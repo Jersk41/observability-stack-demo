@@ -1,0 +1,140 @@
+rule_files:
+  - ../rules/application.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 60 req/min = 1 req/s; 10% of requests land in the 1.2-5s bucket
+  - interval: 1m
+    name: latency ratio fires with enough traffic
+    input_series:
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.1"}'
+        values: "0+51x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.3"}'
+        values: "0+51x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="1.2"}'
+        values: "0+51x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="5"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="+Inf"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_count{service_name="demo-api"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - alertname: HighLatencyP95ToMedianRatio
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service_name: demo-api
+            exp_annotations:
+              summary: "P95 latency is more than 4x the median on demo-api"
+              description: "P95 is 63.5x the median over the last 2 minutes."
+
+  - interval: 1m
+    name: latency ratio quiet when latencies are uniform
+    input_series:
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.1"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.3"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="1.2"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="5"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="+Inf"}'
+        values: "0+60x10"
+      - series: 'traefik_service_request_duration_seconds_count{service_name="demo-api"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - alertname: HighLatencyP95ToMedianRatio
+        eval_time: 6m
+        exp_alerts: []
+
+  # 6 req/min = 0.1 req/s, below the 0.5 req/s guard
+  - interval: 1m
+    name: latency ratio suppressed on low traffic
+    input_series:
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.1"}'
+        values: "0+5x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="0.3"}'
+        values: "0+5x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="1.2"}'
+        values: "0+5x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="5"}'
+        values: "0+6x10"
+      - series: 'traefik_service_request_duration_seconds_bucket{service_name="demo-api", le="+Inf"}'
+        values: "0+6x10"
+      - series: 'traefik_service_request_duration_seconds_count{service_name="demo-api"}'
+        values: "0+6x10"
+    alert_rule_test:
+      - alertname: HighLatencyP95ToMedianRatio
+        eval_time: 6m
+        exp_alerts: []
+
+  # 5xx share: 10/60 = 16.7%
+  - interval: 1m
+    name: 5xx fires above 5 percent
+    input_series:
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="200"}'
+        values: "0+50x10"
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="500"}'
+        values: "0+10x10"
+    alert_rule_test:
+      - alertname: High5xxRate
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service_name: demo-api
+            exp_annotations:
+              summary: "5xx responses above 5% on demo-api"
+              description: "16.7% of requests returned 5xx over the last 2 minutes."
+
+  - interval: 1m
+    name: 5xx quiet at 1 percent
+    input_series:
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="200"}'
+        values: "0+99x10"
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="500"}'
+        values: "0+1x10"
+    alert_rule_test:
+      - alertname: High5xxRate
+        eval_time: 6m
+        exp_alerts: []
+
+  # all requests fail but only 0.1 req/s
+  - interval: 1m
+    name: 5xx suppressed on low traffic
+    input_series:
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="200"}'
+        values: "0+0x10"
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="500"}'
+        values: "0+6x10"
+    alert_rule_test:
+      - alertname: High5xxRate
+        eval_time: 6m
+        exp_alerts: []
+
+  - interval: 1m
+    name: 5xx evaluated per service_name
+    input_series:
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="200"}'
+        values: "0+50x10"
+      - series: 'traefik_service_requests_total{service_name="demo-api", code="500"}'
+        values: "0+10x10"
+      - series: 'traefik_service_requests_total{service_name="other", code="200"}'
+        values: "0+60x10"
+      - series: 'traefik_service_requests_total{service_name="other", code="500"}'
+        values: "0+0x10"
+    alert_rule_test:
+      - alertname: High5xxRate
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service_name: demo-api
+            exp_annotations:
+              summary: "5xx responses above 5% on demo-api"
+              description: "16.7% of requests returned 5xx over the last 2 minutes."
+
